@@ -1,24 +1,20 @@
 # Under One Sky – Dưới Một Bầu Trời
 
-Website Year End responsive gồm Participant Space và Organizer Space.
+Website Year End với Supabase + Vercel.
 
-## Cấu hình đã điền
-- Supabase Project URL đã được điền vào `config.js`.
-- Supabase Publishable Key đã được điền vào `config.js`.
-- Đây là publishable key dành cho frontend; không dùng Secret/Service Role key.
+## Bản cập nhật giao diện và hoạt động
+- Memory Wall: chọn sticker khi đăng ký ức; sticker được lưu trong Supabase sau khi chạy migration.
+- Vision Board: 6 template trang trí, tải ảnh cá nhân, thêm mục tiêu và sticker, tải bản hoàn chỉnh dạng PNG về máy.
+- Lucky Wheel: vòng quay 12 thông điệp Kinh Thánh, quay không giới hạn; lịch sử thông điệp lưu trên trình duyệt của người tham gia.
+- Photo Booth: 5 template, tải ảnh hoặc chụp camera, tạo ảnh mới và tải JPG không giới hạn. Có thể tự nguyện chia sẻ vào thư viện cộng đồng.
+- Trang chủ: 6 khu vực được sắp xếp thành lưới 3 cột trên màn hình lớn và tự co giãn trên điện thoại.
 
-## File trong dự án
-- `index.html`: giao diện và chức năng website.
-- `config.js`: cấu hình kết nối Supabase.
-- `supabase-schema.sql`: tạo database, Row Level Security và Realtime.
-- `README_DEPLOY.md`: hướng dẫn cấu hình Supabase, tạo tài khoản BTC và deploy Vercel.
-- `vercel.json`: cấu hình static hosting.
+## Triển khai phiên bản mới
+1. Giải nén gói ZIP.
+2. Tải toàn bộ nội dung bên trong thư mục `under-one-sky` lên GitHub repository đang kết nối với Vercel; ghi đè tệp trùng tên.
+3. Commit lên nhánh `main`. Vercel sẽ tự động triển khai.
+4. Trong Supabase > SQL Editor, chạy nội dung `supabase-visual-update.sql` một lần để thêm cột sticker cho Memory Wall.
+5. Kiểm tra các chức năng trên website.
 
-## Bắt đầu
-1. Trong Supabase Dashboard, mở SQL Editor → New query.
-2. Dán và chạy toàn bộ `supabase-schema.sql`.
-3. Tạo tài khoản BTC trong Authentication → Users.
-4. Thêm UUID của tài khoản BTC vào `public.admin_users` theo hướng dẫn trong `README_DEPLOY.md`.
-5. Deploy toàn bộ thư mục lên Vercel hoặc chạy thử bằng `python -m http.server 8000`.
-
-Không bao giờ đặt Service Role/Secret Key vào frontend. Xem `README_DEPLOY.md` để biết checklist triển khai và các giới hạn hiện tại.
+## Cấu hình
+`config.js` giữ URL Supabase và Publishable/anon key hiện tại. Không đặt Service Role Key hoặc secret key trong website.
