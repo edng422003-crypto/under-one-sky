@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const GROUPS = new Set(['DN1','DN2','DN3','DNBNM']);
-const API_VERSION = '2026-12-17-v3';
+const API_VERSION = '2026-12-17-private-v5';
 const COOKIE = 'uos_nhvc_session_v3';
 const eventEmail = 'event-access@under-one-sky.example';
 const sessionSeconds = 6*60*60;
@@ -19,8 +19,9 @@ function configurationIssue(c){
  return null;
 }
 async function db(c,path,opts={}){const r=await fetch(c.url+path,{...opts,headers:{apikey:c.key,Authorization:'Bearer '+c.key,'Content-Type':'application/json',...opts.headers}});if(!r.ok){const e=new Error('Database request failed: '+r.status);e.upstream=r.status;throw e;}if(r.status===204)return null;const text=await r.text();return text?JSON.parse(text):null}
-async function getUser(c,req){const token=req.headers.authorization;if(!/^Bearer \S+$/.test(token||''))return null;const r=await fetch(c.url+'/auth/v1/user',{headers:{apikey:c.key,Authorization:token}});if(!r.ok){if(r.status===401||r.status===403)return null;const e=new Error('Authentication service failed: '+r.status);e.upstream=r.status;throw e}const user=await r.json();if(!user.id)return null;if(user.email===eventEmail)return user;const admin=await db(c,'/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id)+'&limit=1');return admin.length?user:null}
+async function getUser(c,req){const token=req.headers.authorization;if(!/^Bearer \S+$/.test(token||''))return null;const r=await fetch(c.url+'/auth/v1/user',{headers:{apikey:c.key,Authorization:token}});if(!r.ok){if(r.status===401||r.status===403)return null;const e=new Error('Authentication service failed: '+r.status);e.upstream=r.status;throw e}const user=await r.json();if(!user.id)return null;if(user.email===eventEmail)return {...user,isAdmin:false};const admin=await db(c,'/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id)+'&limit=1');return admin.length?{...user,isAdmin:true}:null}
 async function listPosts(c,table,full){const result=[];const select=full?'*':'name';for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/'+table+'?select='+select+'&hidden=not.is.true&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break;}return result}
+async function listWishNotices(c){const result=[];for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/uos_legacy_wish_notices?select=name&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break}return result}
 module.exports=async function(req,res){
  res.setHeader('Cache-Control','no-store, private');res.setHeader('Vary','Cookie, Authorization');res.setHeader('X-UOS-API-Version',API_VERSION);
  if(req.method==='GET')return res.status(200).json({ok:true,version:API_VERSION});
@@ -49,13 +50,14 @@ module.exports=async function(req,res){
   stage=action;
   if(action==='feed'){
    const full=nhvc&&body.wantNhvc===true;
-   const [memories,wishes]=await Promise.all([listPosts(c,'memories',full),listPosts(c,'wishes',full)]);
+   const [memories,wishes]=await Promise.all([listPosts(c,'memories',full),listWishNotices(c)]);
    return res.status(200).json({ok:true,nhvc:full,memories,wishes});
   }
+  if(action==='wish_notices')return res.status(200).json({ok:true,wishes:await listWishNotices(c)});
   if(action==='legacy_rpc'){
    if(!nhvc)return res.status(403).json({ok:false,error:'Cần xác thực NHVC'});
    const a=body.args||{},rpc=body.rpc;
-   const validKey=k=>typeof k==='string'&&/^(memories|wishes):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
+   const validKey=k=>typeof k==='string'&&/^memories:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
    const uuid=k=>typeof k==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
    const batch=n=>Array.isArray(a.p_keys)&&a.p_keys.length>0&&a.p_keys.length<=n&&a.p_keys.every(validKey);
    let args;
@@ -67,18 +69,7 @@ module.exports=async function(req,res){
    const result=await db(c,'/rest/v1/rpc/'+rpc,{method:'POST',body:JSON.stringify(args)});
    return res.status(200).json({ok:true,data:result});
   }
-  if(action==='send'){
-   const name=typeof body.name==='string'?body.name.trim():'',group=body.group,text=typeof body.text==='string'?body.text.trim():'',template=body.template;
-   if(!name||name.length>150||!GROUPS.has(group)||!text||text.length>12000||!Number.isInteger(template)||template<0||template>4||(/-NHVC$/i.test(name)&&!nhvc))return res.status(400).json({ok:false,error:'Thông tin thư không hợp lệ'});
-   await db(c,'/rest/v1/uos_nhvc_letters',{method:'POST',headers:{Prefer:'return=minimal'},body:JSON.stringify({sender_name:name,group_code:group,body:text,template})});
-   return res.status(200).json({ok:true});
-  }
-  if(action==='inbox'){
-   if(!nhvc)return res.status(403).json({ok:false,error:'Chỉ NHVC đã xác thực được đọc thư'});
-   const offset=Number.isInteger(body.offset)&&body.offset>=0&&body.offset<=100000?body.offset:0;
-   const letters=await db(c,'/rest/v1/uos_nhvc_letters?select=id,sender_name,group_code,body,template,created_at&order=created_at.desc,id.desc&offset='+offset+'&limit=40');
-   return res.status(200).json({ok:true,letters,more:letters.length===40});
-  }
+  if(action==='send'||action==='inbox')return res.status(410).json({ok:false,error:'Letter to Myself hiện là chế độ cá nhân. Không lưu hoặc đọc thư qua máy chủ.'});
   return res.status(400).json({ok:false});
- }catch(e){console.error('UOS API v3: stage='+stage+' upstream='+(e.upstream||'network'));const status=e.upstream?'HTTP '+e.upstream:'lỗi kết nối';const area={auth:'xác thực Supabase',pin:'kiểm tra PIN',feed:'tải thông báo',send:'gửi thư',inbox:'đọc thư',legacy_rpc:'tương tác'}[stage]||'xử lý';return res.status(503).json({ok:false,error:'Máy chủ gặp lỗi khi '+area+' ('+status+'). Kiểm tra cấu hình Supabase/Vercel.'})}
+ }catch(e){console.error('UOS API BTC: stage='+stage+' upstream='+(e.upstream||'network'));const status=e.upstream?'HTTP '+e.upstream:'lỗi kết nối';const area={auth:'xác thực Supabase',pin:'kiểm tra PIN',feed:'tải thông báo',send:'gửi thư',inbox:'đọc thư',legacy_rpc:'tương tác'}[stage]||'xử lý';return res.status(503).json({ok:false,error:'Máy chủ gặp lỗi khi '+area+' ('+status+'). Kiểm tra cấu hình Supabase/Vercel.'})}
 };
