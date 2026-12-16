@@ -179,14 +179,24 @@ function openAdminLogin(){document.getElementById('adminModal').classList.remove
 function closeAdminLogin(){document.getElementById('adminModal').classList.add('hidden')}
 function initSupabase(){if(!cfg.url||!cfg.anonKey||!window.supabase?.createClient){setConnectionLabel('Chế độ thử nghiệm trên thiết bị này');return false}try{sb=window.supabase.createClient(cfg.url,cfg.anonKey);setConnectionLabel('Đã cấu hình Supabase');return true}catch(e){console.error(e);setConnectionLabel('Cấu hình Supabase không hợp lệ');return false}}
 function setConnectionLabel(s){const el=document.getElementById('connectionStatus');if(el)el.textContent=s;}
-let nhvcVerified=false,protectedFeedVersion=0;
+let nhvcVerified=false,protectedFeedVersion=0,protectedFeedError='';
+const NHVC_API='/api/nhvc-v3';
+const NHVC_API_VERSION='2026-12-17-v3';
 async function nhvcRequest(payload){
- if(!sb)throw Error('Chưa kết nối máy chủ sự kiện.');
- const {data:auth}=await sb.auth.getSession();const token=auth?.session?.access_token;
- if(!token)throw Error('Vui lòng đăng nhập lại sự kiện.');
- const r=await fetch('/api/nhvc',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(payload)});
+ const headers={'Content-Type':'application/json'};
+ if(payload.action!=='logout'){
+  if(!sb)throw Error('Chưa kết nối máy chủ sự kiện.');
+  const {data:auth}=await sb.auth.getSession();const token=auth?.session?.access_token;
+  if(!token)throw Error('Vui lòng đăng xuất và đăng nhập lại bằng mật khẩu sự kiện.');
+  headers.Authorization='Bearer '+token;
+ }
+ let r;
+ try{r=await fetch(NHVC_API,{method:'POST',credentials:'same-origin',cache:'no-store',headers,body:JSON.stringify(payload)})}
+ catch{throw Error('Không kết nối được API mới. Kiểm tra mạng hoặc thử lại.')}
+ if(r.headers.get('X-UOS-API-Version')!==NHVC_API_VERSION){throw Error('API mới chưa hoạt động (HTTP '+r.status+'). Kiểm tra file api/nhvc-v3.js trên Vercel.')}
  const x=await r.json().catch(()=>({}));
- if(!r.ok||!x.ok){const e=Error(x.error||(r.status===401?'Mật khẩu sai hoặc phiên sự kiện hết hạn.':'Chưa thể kết nối NHVC.'));e.status=r.status;throw e}return x;
+ if(!r.ok||!x.ok){const e=Error(x.error||('Máy chủ không xử lý được yêu cầu (HTTP '+r.status+').'));e.status=r.status;throw e}
+ return x;
 }
 function isNhvcName(){return !!user?.name&&/-NHVC$/i.test(user.name)}
 function canReadLegacy(){return adminSession||nhvcVerified}
@@ -217,8 +227,8 @@ async function refreshProtectedFeed(){
   if(adminSession){const results=await Promise.all([sb.from('memories').select('*').order('created_at',{ascending:false}),sb.from('wishes').select('*').order('created_at',{ascending:false})]);if(results.some(r=>r.error))throw Error('Chưa tải được bài đăng.');m=results[0].data;w=results[1].data}
   else{const r=await nhvcRequest({action:'feed',wantNhvc:isNhvcName()});m=r.memories;w=r.wishes;verified=!!r.nhvc&&isNhvcName()}
   if(generation!==protectedFeedVersion)return;
-  const changed=nhvcVerified!==verified||JSON.stringify(data.memories)!==JSON.stringify(m||[])||JSON.stringify(data.wishes)!==JSON.stringify(w||[]);if(nhvcVerified&&!verified)clearLegacyCaches();nhvcVerified=verified;data.memories=m||[];data.wishes=w||[];if(!verified)clearLetterInbox();refreshStats();if(changed||!document.getElementById('memoryList').childElementCount){renderMemories();renderWishes();}if(adminSession){renderAdminTable('memories');renderAdminTable('wishes')}else if(verified&&currentFeature==='wish'&&!document.getElementById('app').classList.contains('hidden')&&!document.getElementById('nhvcLetterList').childElementCount)loadNhvcInbox(true)
- }catch(e){if(generation===protectedFeedVersion){clearProtectedContents();toast('Chưa tải được thông báo. Kiểm tra kết nối máy chủ.');}}
+  const recovered=!!protectedFeedError;protectedFeedError='';const changed=recovered||nhvcVerified!==verified||JSON.stringify(data.memories)!==JSON.stringify(m||[])||JSON.stringify(data.wishes)!==JSON.stringify(w||[]);if(nhvcVerified&&!verified)clearLegacyCaches();nhvcVerified=verified;data.memories=m||[];data.wishes=w||[];if(!verified)clearLetterInbox();refreshStats();if(changed||!document.getElementById('memoryList').childElementCount){renderMemories();renderWishes();}if(adminSession){renderAdminTable('memories');renderAdminTable('wishes')}else if(verified&&currentFeature==='wish'&&!document.getElementById('app').classList.contains('hidden')&&!document.getElementById('nhvcLetterList').childElementCount)loadNhvcInbox(true)
+ }catch(e){if(generation===protectedFeedVersion){protectedFeedError=e.message||'Chưa tải được thông báo.';clearProtectedContents();document.getElementById('memoryFeedHint').textContent=protectedFeedError;document.getElementById('letterFeedHint').textContent=protectedFeedError;toast(protectedFeedError);}}
 }
 async function refreshFromCloud(){
  if(!sb)return;
@@ -238,13 +248,18 @@ async function joinNow(){
  if(mode&&!/^\d{4}$/.test(pin)){toast('Vui lòng nhập mật khẩu 4 chữ số.');return}
  participantJoining=true;const btn=document.getElementById('nhvcJoinButton');btn.disabled=true;
  try{
-  if(mode){await nhvcRequest({action:'login',pin});name=group+'-'+name+'-NHVC'}
+  if(mode){
+   const login=await nhvcRequest({action:'login',pin});if(!login.nhvc)throw Error('API chưa xác nhận quyền NHVC.');
+   const session=await nhvcRequest({action:'session'});if(!session.nhvc)throw Error('Phiên NHVC chưa được lưu. Kiểm tra cookie của website và thử lại.');
+   name=group+'-'+name+'-NHVC';
+  }
   else if(sb){await nhvcRequest({action:'logout'})}
   if(sb){const existing=await sb.from('members').select('id').eq('name',name).eq('group_code',group).limit(1);const {error}=existing.error?existing:existing.data.length?{error:null}:await sb.from('members').insert({name,group_code:group});if(error)throw error}
   clearProtectedContents();adminSession=false;user={name,group};localStorage.setItem(USER,JSON.stringify(user));document.getElementById('nhvcPin').value='';clearLetterEditor();
-  if(sb)await refreshFromCloud();else{if(!data.members.some(m=>m.name===name&&m.group===group))data.members.unshift({id:id(),name,group,group_code:group,joined:stamp()});persist()}
-  if(mode&&!nhvcVerified){toast('Chưa xác nhận được chế độ NHVC. Vui lòng thử lại.');return}
+  nhvcVerified=mode;protectedFeedError='';
+  if(!sb){if(!data.members.some(m=>m.name===name&&m.group===group))data.members.unshift({id:id(),name,group,group_code:group,joined:stamp()});persist()}
   closeJoin();enterApp('memory');toast('Chào '+name+'! Chào mừng bạn đến với bầu trời chung ♡');
+  if(sb)refreshFromCloud();
  }catch(e){toast(e.message||'Chưa thể đăng nhập. Vui lòng thử lại.')}finally{participantJoining=false;btn.disabled=false}
 }
 function changeUser(){openJoin()}function enterFeature(f){if(!user||(isNhvcName()&&!nhvcVerified&&!adminSession)){openJoin();return}enterApp(f)}function enterApp(f){hideViews();document.getElementById('app').classList.remove('hidden');document.getElementById('userName').textContent=user.name;document.getElementById('userGroup').textContent=user.group+' · '+GROUPS[user.group].name;document.getElementById('userAvatar').textContent=GROUPS[user.group].emoji;showFeature(f)}
@@ -255,7 +270,7 @@ function cloudNotice(x,i,type){const name=x.name||'Một người bạn ẩn dan
 function renderMemories(){
  const el=document.getElementById('memoryList');if(!el)return;
  const items=data.memories.filter(x=>!x.hidden),full=canReadLegacy();
- el.classList.toggle('cloud-feed',!full);document.getElementById('memoryReauth').classList.toggle('hidden',!isNhvcName()||full);document.getElementById('memoryFeedHint').textContent=full?'Câu chuyện từ những người bạn cùng bầu trời.':'Mỗi đám mây là một ký ức đã được lưu lại.';
+ el.classList.toggle('cloud-feed',!full);document.getElementById('memoryReauth').classList.toggle('hidden',!isNhvcName()||full);document.getElementById('memoryFeedHint').textContent=protectedFeedError|| (full?'Câu chuyện từ những người bạn cùng bầu trời.':'Mỗi đám mây là một ký ức đã được lưu lại.');
  el.innerHTML=items.length?items.map((x,i)=>full?`<article class="memory-card"><div class="memory-stickers">${(x.stickers||['✦','☀️','✧']).map(st=>`<span>${esc(st)}</span>`).join('')}</div>${postAuthor(x)}<span class="tag">${esc(x.type||'Kỷ niệm')}</span><h3>${esc(x.title||'Một mảnh ký ức')}</h3><p>${esc(x.text)}</p>${reactionHTML("memories",x.id)}</article>`:cloudNotice(x,i,'memories')).join(''):'<div class="empty" style="grid-column:1/-1"><div>☁️</div>Chưa có mảnh ký ức nào.</div>';
 }
 function wishHTML(x){return `<article class="wish-card">${postAuthor(x)}<div class="meta">💌 ${esc(x.to||'Tất cả mọi người')}</div><p class="wish">“${esc(x.text)}”</p>${reactionHTML("wishes",x.id)}</article>`}
@@ -263,7 +278,7 @@ function renderWishes(){
  const el=document.getElementById('wishList');if(!el)return;
  const full=canReadLegacy(),items=data.wishes.filter(x=>!x.hidden);
  el.classList.toggle('cloud-feed',!full);document.getElementById('nhvcInbox').classList.toggle('hidden',!nhvcVerified);document.getElementById('randomWishBtn').classList.toggle('hidden',!full);
- document.getElementById('letterReauth').classList.toggle('hidden',!isNhvcName()||full);document.getElementById('letterFeedHint').textContent=full?'Những nội dung công khai của Wish Box trước đây.':'Những đám mây chỉ thông báo tên người đã gửi thư công khai trước đây.';
+ document.getElementById('letterReauth').classList.toggle('hidden',!isNhvcName()||full);document.getElementById('letterFeedHint').textContent=protectedFeedError|| (full?'Những nội dung công khai của Wish Box trước đây.':'Những đám mây chỉ thông báo tên người đã gửi thư công khai trước đây.');
  const random=document.getElementById('randomWish');if(!full){random.classList.add('hidden');random.replaceChildren()}
  el.innerHTML=items.length?items.map((x,i)=>full?wishHTML(x):cloudNotice(x,i,'wishes')).join(''):'<div class="empty" style="grid-column:1/-1"><div>☁️</div>Chưa có thư công khai trước đây.</div>';
 }
@@ -440,7 +455,7 @@ async function skyLogin(admin=false){if(skyBusy)return;skyBusy=true;const e=docu
 
 let skyLoggingOut=false;
 async function logoutSky(){lockLetterArchive();clearLetterInbox();if(skyLoggingOut)return;skyLoggingOut=true;try{if(sb){try{await nhvcRequest({action:'logout'})}catch{}const {error}=await sb.auth.signOut({scope:'local'});if(error)throw error;}resetSkySession();toast('Đã đăng xuất');}catch(e){toast('Chưa đăng xuất được: '+e.message);}finally{skyLoggingOut=false;}}
-function resetSkySession(){adminSession=false;user=null;clearProtectedContents();clearLetterEditor();fetch('/api/nhvc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'logout'})}).catch(()=>{});chosenGroup='';localStorage.removeItem(USER);if(realtimeChannel&&sb){sb.removeChannel(realtimeChannel);realtimeChannel=null;}stopBoothCamera();closeJoin();const d=document.getElementById('postDetail');if(d?.open)d.close();document.getElementById('skyGate').hidden=false;document.getElementById('skyAdmin').hidden=true;['skyPass','skyAdminPass','joinName'].forEach(id=>document.getElementById(id).value='');document.querySelectorAll('[data-group].selected').forEach(el=>el.classList.remove('selected'));document.getElementById('skyError').textContent='';showHome();}
+function resetSkySession(){adminSession=false;user=null;clearProtectedContents();clearLetterEditor();fetch(NHVC_API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'logout'})}).catch(()=>{});chosenGroup='';localStorage.removeItem(USER);if(realtimeChannel&&sb){sb.removeChannel(realtimeChannel);realtimeChannel=null;}stopBoothCamera();closeJoin();const d=document.getElementById('postDetail');if(d?.open)d.close();document.getElementById('skyGate').hidden=false;document.getElementById('skyAdmin').hidden=true;['skyPass','skyAdminPass','joinName'].forEach(id=>document.getElementById(id).value='');document.querySelectorAll('[data-group].selected').forEach(el=>el.classList.remove('selected'));document.getElementById('skyError').textContent='';showHome();}
 document.addEventListener('click',e=>{const card=e.target.closest('.zoomable-post');if(!card||e.target.closest('.reaction-bar,.comments-area,a,input,textarea,select')|| (e.target.closest('button')&&!e.target.closest('.post-expand')))return;const key=card.querySelector('.reaction-bar')?.dataset.reactionKey;if(!key)return;const [type,id]=key.split(':');const d=document.getElementById('postDetail'),body=document.getElementById('postDetailBody');const clone=card.cloneNode(true);clone.querySelectorAll('.reaction-bar,.comments-area,.post-expand').forEach(el=>el.remove());const img=clone.querySelector('img');const media=document.createElement('div');media.className='post-detail-media';if(img){img.removeAttribute('style');img.loading='eager';media.append(img);}else{media.textContent='Bài đăng chưa có ảnh';}const side=document.createElement('div');side.className='post-detail-side';const header=document.createElement('div');header.className='soft-author';const avatar=document.createElement('span');avatar.className='soft-avatar';const info=document.createElement('div');const name=document.createElement('strong');const sub=document.createElement('small');if(type==='photo_gallery'){const author=clone.querySelector('strong'),meta=clone.querySelector('small');const parts=(meta?.textContent||'').split(' · ');const group=parts.shift()||'';avatar.textContent=GROUPS[group]?.emoji||'☁️';name.textContent=author?.textContent||'';sub.textContent=group;author?.remove();meta?.remove();const caption=document.createElement('p');caption.className='soft-caption';caption.textContent=parts.join(' · ');info.append(name,sub);header.append(avatar,info);side.append(header,caption);}else{const meta=clone.querySelector('.meta');avatar.textContent='🌈';const a=clone.querySelector('.post-author');name.textContent=a?.querySelector('strong')?.textContent||meta?.textContent||'';sub.textContent=a?.querySelector('small')?.textContent||'';a?.remove();info.append(name,sub);header.append(avatar,info);side.append(header);}while(clone.firstChild)side.append(clone.firstChild);side.insertAdjacentHTML('beforeend',reactionHTML(type,id));body.replaceChildren(media,side);document.getElementById('postDetailTitle').textContent=type==='visions'?'Vision Board':'Photo Booth';d.showModal();refreshReactions();refreshComments();});
 document.addEventListener('DOMContentLoaded',()=>{const d=document.getElementById('postDetail');d.addEventListener('click',e=>{if(e.target===d)d.close()});d.addEventListener('close',()=>{document.getElementById('postDetailBody').replaceChildren()});});
 
