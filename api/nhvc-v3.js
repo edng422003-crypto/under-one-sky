@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const GROUPS = new Set(['DN1','DN2','DN3','DNBNM']);
-const API_VERSION = '2026-12-17-private-v5';
+const API_VERSION = '2026-12-17-v6';
 const COOKIE = 'uos_nhvc_session_v3';
 const eventEmail = 'event-access@under-one-sky.example';
 const sessionSeconds = 6*60*60;
@@ -21,7 +21,36 @@ function configurationIssue(c){
 async function db(c,path,opts={}){const r=await fetch(c.url+path,{...opts,headers:{apikey:c.key,Authorization:'Bearer '+c.key,'Content-Type':'application/json',...opts.headers}});if(!r.ok){const e=new Error('Database request failed: '+r.status);e.upstream=r.status;throw e;}if(r.status===204)return null;const text=await r.text();return text?JSON.parse(text):null}
 async function getUser(c,req){const token=req.headers.authorization;if(!/^Bearer \S+$/.test(token||''))return null;const r=await fetch(c.url+'/auth/v1/user',{headers:{apikey:c.key,Authorization:token}});if(!r.ok){if(r.status===401||r.status===403)return null;const e=new Error('Authentication service failed: '+r.status);e.upstream=r.status;throw e}const user=await r.json();if(!user.id)return null;if(user.email===eventEmail)return {...user,isAdmin:false};const admin=await db(c,'/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id)+'&limit=1');return admin.length?{...user,isAdmin:true}:null}
 async function listPosts(c,table,full){const result=[];const select=full?'*':'name';for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/'+table+'?select='+select+'&hidden=not.is.true&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break;}return result}
-async function listWishNotices(c){const result=[];for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/uos_legacy_wish_notices?select=name&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break}return result}
+async function listWishNotices(c){
+ const result=[];for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/uos_letter_notices?select=id,name&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break}return result;
+}
+const uuid=x=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
+function photoObjectPath(url,projectUrl){
+ try{
+  const u=new URL(url),base=new URL(projectUrl);
+  if(u.origin!==base.origin||u.search||u.hash)return null;
+  const prefix='/storage/v1/object/public/uos-photos/';
+  if(!u.pathname.startsWith(prefix))return null;
+  const path=decodeURIComponent(u.pathname.slice(prefix.length));
+  // Recognize only this app's Photo Booth filenames, never Vision Board or arbitrary files.
+  return /^(?:[0-9]+-[a-z0-9]+|photo-booth-[0-9a-f-]{36})\.jpg$/i.test(path)?path:null;
+ }catch{return null;}
+}
+async function cleanupPhotos(c,body,res){
+ const cfg=await db(c,'/rest/v1/uos_photo_cleanup_settings?select=token&singleton=eq.true&limit=1');
+ if(!safeEqual(body.token,cfg[0]?.token))return res.status(403).json({ok:false});
+ const rows=await db(c,'/rest/v1/rpc/uos_photo_cleanup_batch',{method:'POST',body:'{}'});
+ const valid=[],skipped=[];
+ for(const row of rows||[]){const path=photoObjectPath(row.image_url,c.url);(path?valid:skipped).push({url:row.image_url,path});}
+ if(valid.length){
+  await db(c,'/storage/v1/object/uos-photos',{method:'DELETE',body:JSON.stringify({prefixes:[...new Set(valid.map(x=>x.path))]})});
+ }
+ // An unrecognized or external image is never deleted by this worker.
+ // Remove only processed queue rows; failed Storage requests remain queued for retry.
+ if(valid.length||skipped.length)await db(c,'/rest/v1/rpc/uos_complete_photo_cleanup',{method:'POST',body:JSON.stringify({p_urls:[...valid,...skipped].map(row=>row.url)})});
+ if(skipped.length)console.warn('UOS photo cleanup: skipped unrecognized URL count='+skipped.length);
+ return res.status(200).json({ok:true,deleted:valid.length,skipped:skipped.length});
+}
 module.exports=async function(req,res){
  res.setHeader('Cache-Control','no-store, private');res.setHeader('Vary','Cookie, Authorization');res.setHeader('X-UOS-API-Version',API_VERSION);
  if(req.method==='GET')return res.status(200).json({ok:true,version:API_VERSION});
@@ -33,6 +62,7 @@ module.exports=async function(req,res){
  const c=env(),issue=configurationIssue(c);if(issue)return res.status(503).json({ok:false,error:issue});
  let stage='auth';
  try{
+  if(action==='cleanup_photos'){stage='cleanup_photos';return await cleanupPhotos(c,body,res);}
   const user=await getUser(c,req);if(!user)return res.status(401).json({ok:false,error:'Không xác thực được phiên sự kiện trên Supabase. Hãy đăng xuất và đăng nhập lại; nếu vẫn lỗi, kiểm tra Project URL và khóa service_role cùng dự án.'});
   if(action==='login'){
    stage='pin';
@@ -54,6 +84,15 @@ module.exports=async function(req,res){
    return res.status(200).json({ok:true,nhvc:full,memories,wishes});
   }
   if(action==='wish_notices')return res.status(200).json({ok:true,wishes:await listWishNotices(c)});
+  if(action==='letter_notice'){
+   // Only the notice UUID and display name are accepted; no text, recipient or password.
+   if(!uuid(body.id)||typeof body.name!=='string'||body.name.trim()!==body.name||body.name.length<1||body.name.length>120)return res.status(400).json({ok:false,error:'Thông báo thư không hợp lệ.'});
+   if(/-NHVC$/i.test(body.name)&&!nhvc)return res.status(403).json({ok:false,error:'Cần xác thực lại NHVC để gửi thông báo thư.'});
+   const registered=await db(c,'/rest/v1/members?select=id&name=eq.'+encodeURIComponent(body.name)+'&limit=1');
+   if(!registered.length)return res.status(400).json({ok:false,error:'Tên người tham gia chưa được đăng ký.'});
+   await db(c,'/rest/v1/uos_letter_notices?on_conflict=id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify({id:body.id,name:body.name})});
+   return res.status(200).json({ok:true});
+  }
   if(action==='legacy_rpc'){
    if(!nhvc)return res.status(403).json({ok:false,error:'Cần xác thực NHVC'});
    const a=body.args||{},rpc=body.rpc;
@@ -71,5 +110,5 @@ module.exports=async function(req,res){
   }
   if(action==='send'||action==='inbox')return res.status(410).json({ok:false,error:'Letter to Myself hiện là chế độ cá nhân. Không lưu hoặc đọc thư qua máy chủ.'});
   return res.status(400).json({ok:false});
- }catch(e){console.error('UOS API BTC: stage='+stage+' upstream='+(e.upstream||'network'));const status=e.upstream?'HTTP '+e.upstream:'lỗi kết nối';const area={auth:'xác thực Supabase',pin:'kiểm tra PIN',feed:'tải thông báo',send:'gửi thư',inbox:'đọc thư',legacy_rpc:'tương tác'}[stage]||'xử lý';return res.status(503).json({ok:false,error:'Máy chủ gặp lỗi khi '+area+' ('+status+'). Kiểm tra cấu hình Supabase/Vercel.'})}
+ }catch(e){console.error('UOS API BTC: stage='+stage+' upstream='+(e.upstream||'network'));const status=e.upstream?'HTTP '+e.upstream:'lỗi kết nối';const area={auth:'xác thực Supabase',pin:'kiểm tra PIN',feed:'tải thông báo',send:'gửi thư',inbox:'đọc thư',legacy_rpc:'tương tác',letter_notice:'gửi thông báo thư',cleanup_photos:'dọn ảnh hết hạn'}[stage]||'xử lý';return res.status(503).json({ok:false,error:'Máy chủ gặp lỗi khi '+area+' ('+status+'). Kiểm tra cấu hình Supabase/Vercel.'})}
 };
