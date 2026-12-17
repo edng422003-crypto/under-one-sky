@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const GROUPS = new Set(['DN1','DN2','DN3','DNBNM']);
-const API_VERSION = '2026-12-17-v6';
+const API_VERSION = '2026-12-18-v7';
 const COOKIE = 'uos_nhvc_session_v3';
 const eventEmail = 'event-access@under-one-sky.example';
 const sessionSeconds = 6*60*60;
@@ -21,6 +21,30 @@ function configurationIssue(c){
 async function db(c,path,opts={}){const r=await fetch(c.url+path,{...opts,headers:{apikey:c.key,Authorization:'Bearer '+c.key,'Content-Type':'application/json',...opts.headers}});if(!r.ok){const e=new Error('Database request failed: '+r.status);e.upstream=r.status;throw e;}if(r.status===204)return null;const text=await r.text();return text?JSON.parse(text):null}
 async function getUser(c,req){const token=req.headers.authorization;if(!/^Bearer \S+$/.test(token||''))return null;const r=await fetch(c.url+'/auth/v1/user',{headers:{apikey:c.key,Authorization:token}});if(!r.ok){if(r.status===401||r.status===403)return null;const e=new Error('Authentication service failed: '+r.status);e.upstream=r.status;throw e}const user=await r.json();if(!user.id)return null;if(user.email===eventEmail)return {...user,isAdmin:false};const admin=await db(c,'/rest/v1/admin_users?select=user_id&user_id=eq.'+encodeURIComponent(user.id)+'&limit=1');return admin.length?{...user,isAdmin:true}:null}
 async function listPosts(c,table,full){const result=[];const select=full?'*':'name';for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/'+table+'?select='+select+'&hidden=not.is.true&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break;}return result}
+const visionBucket='uos-vision-private';
+function privateVisionPath(url,c){
+ try{const u=new URL(url),base=new URL(c.url),prefix='/storage/v1/object/public/'+visionBucket+'/';if(u.origin!==base.origin||!u.pathname.startsWith(prefix)||u.search||u.hash)return null;const p=u.pathname.slice(prefix.length);return /^vision-board-[0-9a-f-]{36}\.jpg$/i.test(p)?p:null}catch{return null}
+}
+async function signVisionRows(c,rows){
+ // Only authenticated NHVC or BTC code paths call this function.
+ return Promise.all(rows.map(async row=>{
+  const path=privateVisionPath(row.image_url,c);if(!path)return row;
+  try{
+   const data=await db(c,'/storage/v1/object/sign/'+visionBucket+'/'+encodeURIComponent(path),{method:'POST',body:JSON.stringify({expiresIn:600})});
+   const signed=data?.signedURL||data?.signedUrl;if(typeof signed!=='string')throw Error('Missing URL');
+   const full=signed.startsWith('/object/')?c.url+'/storage/v1'+signed:new URL(signed,c.url).href;
+   if(new URL(full).origin!==new URL(c.url).origin)throw Error('Invalid signed URL');
+   return {...row,image_url:full};
+  }catch(e){console.warn('UOS Vision Board signing failed:',e.upstream||'network');return {...row,image_url:null};}
+ }));
+}
+async function listVisions(c,full,admin=false){
+ const rows=[];const select=full?'*':'name';for(let offset=0;;offset+=200){
+ const batch=await db(c,'/rest/v1/visions?select='+select+(admin?'':'&shared=eq.true')+'&order=created_at.desc,id.desc&offset='+offset+'&limit=200');
+ rows.push(...batch);if(batch.length<200)break;
+ }
+ return full?signVisionRows(c,rows):rows.map(x=>({name:x.name}));
+}
 async function listWishNotices(c){
  const result=[];for(let offset=0;;offset+=200){const rows=await db(c,'/rest/v1/uos_letter_notices?select=id,name&order=created_at.desc,id.desc&offset='+offset+'&limit=200');result.push(...rows);if(rows.length<200)break}return result;
 }
@@ -80,9 +104,10 @@ module.exports=async function(req,res){
   stage=action;
   if(action==='feed'){
    const full=nhvc&&body.wantNhvc===true;
-   const [memories,wishes]=await Promise.all([listPosts(c,'memories',full),listWishNotices(c)]);
-   return res.status(200).json({ok:true,nhvc:full,memories,wishes});
+   const [memories,wishes,visions]=await Promise.all([listPosts(c,'memories',full),listWishNotices(c),listVisions(c,full)]);
+   return res.status(200).json({ok:true,nhvc:full,memories,wishes,visions});
   }
+  if(action==='admin_visions'){if(!user.isAdmin)return res.status(403).json({ok:false,error:'Cần xác thực BTC'});return res.status(200).json({ok:true,visions:await listVisions(c,true,true)});}
   if(action==='wish_notices')return res.status(200).json({ok:true,wishes:await listWishNotices(c)});
   if(action==='letter_notice'){
    // Only the notice UUID and display name are accepted; no text, recipient or password.
@@ -96,7 +121,7 @@ module.exports=async function(req,res){
   if(action==='legacy_rpc'){
    if(!nhvc)return res.status(403).json({ok:false,error:'Cần xác thực NHVC'});
    const a=body.args||{},rpc=body.rpc;
-   const validKey=k=>typeof k==='string'&&/^memories:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
+   const validKey=k=>typeof k==='string'&&/^(?:memories|visions):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
    const uuid=k=>typeof k==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k);
    const batch=n=>Array.isArray(a.p_keys)&&a.p_keys.length>0&&a.p_keys.length<=n&&a.p_keys.every(validKey);
    let args;
