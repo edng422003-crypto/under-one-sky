@@ -57,7 +57,7 @@ function photoObjectPath(url,projectUrl){
   if(!u.pathname.startsWith(prefix))return null;
   const path=decodeURIComponent(u.pathname.slice(prefix.length));
   // Recognize only this app's Photo Booth filenames, never Vision Board or arbitrary files.
-  return /^(?:[0-9]+-[a-z0-9]+|photo-booth-[0-9a-f-]{36})\.jpg$/i.test(path)?path:null;
+  return /^(?:[0-9]+-[a-z0-9]+\.jpg|photo-booth-[0-9a-f-]{36}\.(?:jpg|webp))$/i.test(path)?path:null;
  }catch{return null;}
 }
 async function cleanupPhotos(c,body,res){
